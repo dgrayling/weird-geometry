@@ -2,10 +2,12 @@ extends Node3D
 ## Orchestrates regions, the player and rendering globals.
 ##
 ## Controls: click to capture mouse, WASD move, Shift run, Space jump,
-## 1/2/3 jump to a region, R respawn, F12 screenshot, Esc release mouse.
+## 1/2/3 jump to a region, R respawn, V toggle vsync, F12 screenshot,
+## Esc release mouse. The HUD shows the worst frame of the last 2 seconds.
 ## Debug CLI (after `--`): --region=N --yaw=DEG --pitch=DEG --walk=SEC
 ##   --turn=DEG_PER_SEC --frames=N --shot=PATH (saves PNG then quits)
-##   --profile (with --shot: print the worst frame time)
+##   --profile (log slow frames + pipeline compiles; summary with --shot)
+##   --novsync / --mailbox (vsync mode for profiling)
 
 const KMath = preload("res://scripts/geometry/kmath.gd")
 const Tiling = preload("res://scripts/geometry/tiling.gd")
@@ -53,6 +55,8 @@ var _transition_to := 0
 var _args := {}
 var _frame := 0
 var _worst_frame := 0.0
+var _recent_worst := 0.0  ## HUD: worst frame time in the last 2 s
+var _recent_worst_until := 0
 var _pending: Array = []  ## [dist, tile id] awaiting a mesh, nearest first
 
 
@@ -82,15 +86,42 @@ func _ready() -> void:
 	hud.add_theme_constant_override("outline_size", 4)
 	layer.add_child(hud)
 	player = Player.new()
+	_warm_pipelines()
 
 	for a in OS.get_cmdline_user_args():
 		var kv := a.trim_prefix("--").split("=", true, 1)
 		_args[kv[0]] = kv[1] if kv.size() > 1 else "1"
+	# Build every region's starting area now (~0.15 s) so the first trip
+	# through a gate doesn't stall mid-warp; then start in the chosen one.
+	for i in REGIONS.size():
+		enter_region(i, false)
 	enter_region(int(_args.get("region", "0")), false)
 	if _args.has("yaw"):
 		player.yaw_by(deg_to_rad(float(_args.yaw)))
 	if _args.has("pitch"):
 		player.pitch = deg_to_rad(float(_args.pitch))
+
+
+## Compile every pipeline the game uses at startup, instead of on first use.
+## Tile meshes all share one vertex format, so one instance carrying the near
+## material plus the S³ far pass covers them. tile4 stays the zero matrix, so
+## every vertex collapses to a point and nothing is drawn.
+func _warm_pipelines() -> void:
+	var cfg: Dictionary = REGIONS[2]
+	var tg := Tiling.new(cfg.s, cfg.q)
+	var dummy := TileWorld.TileNode.new()
+	dummy.generated = true
+	var mi := MeshInstance3D.new()
+	mi.mesh = Builder.build_mesh(cfg, tg, dummy)
+	mi.extra_cull_margin = 16384.0
+	var mat := ShaderMaterial.new()
+	mat.shader = shader
+	var far := ShaderMaterial.new()
+	far.shader = far_shader
+	mat.next_pass = far
+	mi.material_override = mat
+	add_child(mi)
+	get_tree().create_timer(1.0).timeout.connect(mi.queue_free)
 
 
 func region_state(i: int) -> Dictionary:
@@ -227,14 +258,22 @@ func _unhandled_input(event: InputEvent) -> void:
 				enter_region(event.keycode - KEY_1, false)
 			KEY_R:
 				enter_region(cur, false)
+			KEY_V:
+				var on := DisplayServer.window_get_vsync_mode() != DisplayServer.VSYNC_DISABLED
+				DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED if on else DisplayServer.VSYNC_ENABLED)
+				# Without vsync, pace frames at the display's refresh rate.
+				Engine.max_fps = roundi(DisplayServer.screen_get_refresh_rate()) if on else 0
 			KEY_F12:
 				_screenshot("user://shot_%d.png" % Time.get_unix_time_from_system())
 
 
 func _process(delta: float) -> void:
 	_frame += 1
-	if _frame > 30:
-		_worst_frame = maxf(_worst_frame, delta)
+	_recent_worst = delta if Time.get_ticks_msec() > _recent_worst_until or delta > _recent_worst else _recent_worst
+	if delta == _recent_worst:
+		_recent_worst_until = Time.get_ticks_msec() + 2000
+	if _args.has("profile"):
+		_profile_frame(delta)
 	var st: Dictionary = regions[cur]
 	var world: TileWorld = st.world
 	var s: int = st.cfg.s
@@ -252,14 +291,18 @@ func _process(delta: float) -> void:
 	player.update(delta, move, run, Input.is_key_pressed(KEY_SPACE), colliders)
 
 	# Recentre when the player's foot leaves the centre tile.
+	var crossed := false
 	for _i in 3:
 		var e: int = st.tg.exit_edge(player.foot())
 		if e < 0 or world.node(world.center).nb[e] < 0:
 			break
 		player.apply_world_change(world.step_center(e))
 		sync_world()
+		crossed = true
 
-	_build_pending(4000)
+	# A crossing already spent this frame's budget on the refresh.
+	if not crossed:
+		_build_pending(4000)
 	RenderingServer.global_shader_parameter_set("view4", player.view_matrix())
 
 	if _transition_t < 0.0 and player.on_gate(colliders):
@@ -267,14 +310,15 @@ func _process(delta: float) -> void:
 		_transition_to = (cur + 1) % REGIONS.size()
 	_update_transition(delta)
 
-	hud.text = "%s   %s  {4,%d}\ntile %d   tiles visible %d / generated %d\nheight %.2f   %d fps\nclick: mouse look · WASD · Shift run · Space jump · 1/2/3 regions · R respawn · step on the glowing pad" % [
+	hud.text = "%s   %s  {4,%d}\ntile %d   tiles visible %d / generated %d\nheight %.2f   %d fps   worst frame %.0f ms   vsync %s\nclick: mouse look · WASD · Shift run · Space jump · 1/2/3 regions · R respawn · V vsync · step on the glowing pad" % [
 		st.cfg.name, ["hyperbolic H³", "flat E³", "spherical S³"][s + 1],
-		st.cfg.q, world.center, world.visible_ids.size(), world.nodes.size(), player.h, Engine.get_frames_per_second()]
+		st.cfg.q, world.center, world.visible_ids.size(), world.nodes.size(), player.h, Engine.get_frames_per_second(),
+		_recent_worst * 1000.0, "off" if DisplayServer.window_get_vsync_mode() == DisplayServer.VSYNC_DISABLED else "on"]
 
 	if _args.has("shot") and _frame == int(_args.get("frames", "30")):
 		_screenshot(_args.shot)
 		if _args.has("profile"):
-			print("worst frame after warm-up: %.1f ms" % (_worst_frame * 1000.0))
+			print("worst frame after warm-up: %.1f ms; pipeline compiles total %s" % [_worst_frame * 1000.0, str(_pipeline_counts())])
 		get_tree().quit()
 
 
@@ -305,6 +349,53 @@ func _update_transition(delta: float) -> void:
 func _set_sky(c: Color) -> void:
 	env.background_color = c
 	RenderingServer.global_shader_parameter_set("fog_color", Vector3(c.r, c.g, c.b))
+
+
+const PIPELINE_MONITORS := {
+	"canvas": Performance.PIPELINE_COMPILATIONS_CANVAS,
+	"mesh": Performance.PIPELINE_COMPILATIONS_MESH,
+	"surface": Performance.PIPELINE_COMPILATIONS_SURFACE,
+	"draw": Performance.PIPELINE_COMPILATIONS_DRAW,
+	"specialization": Performance.PIPELINE_COMPILATIONS_SPECIALIZATION,
+}
+var _prev_pipelines := {}
+
+
+func _pipeline_counts() -> Dictionary:
+	var d := {}
+	for k in PIPELINE_MONITORS:
+		d[k] = int(Performance.get_monitor(PIPELINE_MONITORS[k]))
+	return d
+
+
+## --profile: track the worst frame and report pipeline compiles that
+## happened around each slow frame (> 30 ms).
+func _profile_frame(delta: float) -> void:
+	var now := _pipeline_counts()
+	if _frame > 30:
+		_worst_frame = maxf(_worst_frame, delta)
+	var diff := {}
+	for k in now:
+		var dk: int = now[k] - _prev_pipelines.get(k, 0)
+		if dk != 0:
+			diff[k] = dk
+	if _frame == 1 and _args.has("novsync"):
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+		Engine.max_fps = 60
+	if _frame == 1 and _args.has("mailbox"):
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_MAILBOX)
+		print("vsync mode now: ", DisplayServer.window_get_vsync_mode())
+	if _frame == 1:
+		RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
+	if _frame > 1 and (delta > 0.03 or not diff.is_empty()):
+		var vp := get_viewport().get_viewport_rid()
+		print("frame %d  %.1f ms  new pipelines %s  render cpu %.1f gpu %.1f  process %.1f  physics %.1f" % [
+			_frame, delta * 1000.0, str(diff),
+			RenderingServer.viewport_get_measured_render_time_cpu(vp),
+			RenderingServer.viewport_get_measured_render_time_gpu(vp),
+			Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0,
+			Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0])
+	_prev_pipelines = now
 
 
 func _screenshot(path: String) -> void:

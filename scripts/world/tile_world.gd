@@ -17,6 +17,7 @@ class TileNode:
 	var blocks: Array = []  ## Array of Dictionaries, see region_builder
 	var color := Color.WHITE
 	var mesh: ArrayMesh = null
+	var generated := false  ## contents filled (lazily, see node())
 
 
 var geom: Tiling
@@ -26,7 +27,8 @@ var center := 0
 var frames := {}  ## id -> Projection (tile frame -> centre frame), visible + margin
 var visible_ids: Array[int] = []
 var radius: float
-var on_new_tile: Callable  ## func(node: TileNode) to fill contents
+var margin_tiles := 2.0  ## link-walk margin beyond radius, in circumradii (dedupe safety)
+var on_new_tile: Callable  ## func(node: TileNode) to fill contents; called lazily
 
 
 func _init(geom_: Tiling, radius_: float, new_tile_cb: Callable) -> void:
@@ -42,12 +44,17 @@ func _new_node() -> TileNode:
 	var n := TileNode.new()
 	n.id = nodes.size()
 	nodes.append(n)
-	on_new_tile.call(n)
 	return n
 
 
+## The tile with its contents. Contents are generated on first access, so
+## tiles created at the fog edge cost nothing until they are meshed.
 func node(id: int) -> TileNode:
-	return nodes[id]
+	var n := nodes[id]
+	if not n.generated:
+		n.generated = true
+		on_new_tile.call(n)
+	return n
 
 
 ## Move the centre across edge i of the current centre tile.
@@ -68,7 +75,7 @@ func _cell_key(p: Vector4) -> Vector3i:
 func refresh() -> void:
 	frames = {center: Projection.IDENTITY}
 	var dists := {center: 0.0}
-	var margin := 2.0 * geom.circumradius
+	var margin := margin_tiles * geom.circumradius
 	# Phase 1: walk existing links.
 	var queue: Array[int] = [center]
 	var qi := 0
