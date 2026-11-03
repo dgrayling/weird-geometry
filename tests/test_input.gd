@@ -10,6 +10,7 @@ var start_tile := 0
 var start_foot := Vector4()
 var start_fwd := Vector4()
 var failures := 0
+var peak_h := 0.0
 
 
 func _initialize() -> void:
@@ -34,12 +35,15 @@ func check(cond: bool, msg: String) -> void:
 func _process(_delta: float) -> bool:
 	frame += 1
 	var p = main.player
+	if frame >= 10 and frame < 74:
+		peak_h = maxf(peak_h, p.h)
 	match frame:
 		10:
 			key(KEY_SPACE, true)
 		15:
 			key(KEY_SPACE, false)
-			check(p.h > 0.13, "Space jumps (eye height %.3f)" % p.h)
+		74:
+			check(peak_h > 0.15, "Space jumps (peak eye height %.3f)" % peak_h)
 		75:
 			check(absf(p.h - 0.12) < 1e-3, "lands again (eye height %.3f)" % p.h)
 			start_foot = p.foot()

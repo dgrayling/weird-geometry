@@ -26,7 +26,11 @@ static func make_block(tg: Tiling, rect: Vector4, h0: float, h1: float, color: C
 		if f.dot(mid) > 0.0:
 			f = -f
 		funcs.append(f)
-	return {"kind": kind, "rect": rect, "h0": h0, "h1": h1, "color": color, "corners": c, "funcs": funcs}
+	var reach := 0.0
+	for p in c:
+		reach = maxf(reach, KMath.dist(tg.s, mid, p))
+	return {"kind": kind, "rect": rect, "h0": h0, "h1": h1, "color": color, "corners": c, "funcs": funcs,
+		"center": mid, "reach": reach}
 
 
 static func gen_contents(cfg: Dictionary, tg: Tiling, node, rng: RandomNumberGenerator) -> void:
@@ -134,26 +138,67 @@ static func build_mesh(cfg: Dictionary, tg: Tiling, node) -> ArrayMesh:
 	buf.add_grid(nd, nd, func(u, v): return tg.uv_point(u, v), func(u, v): return Vector2(u, v), node.color, KIND_FLOOR)
 
 	for blk in node.blocks:
-		var c: Array[Vector4] = blk.corners
-		var h0: float = blk.h0
-		var h1: float = blk.h1
-		var col: Color = blk.color
-		var kind := KIND_GATE if blk.kind == "gate" else KIND_BLOCK
-		var hn := clampi(ceili((h1 - h0) / 0.08), 1, 8)
-		for i in 4:
-			var a := c[i]
-			var b := c[(i + 1) % 4]
-			var en := clampi(ceili(KMath.dist(s, a, b) / 0.08), 1, 8)
-			buf.add_grid(en, hn,
-				func(t, hh): return KMath.lift(s, KMath.normalize_point(s, a.lerp(b, t)), lerpf(h0, h1, hh)),
-				func(t, hh): return Vector2(t, hh),
-				col * SIDE_SHADE[i] if kind != KIND_GATE else col, kind)
-		var rn := clampi(ceili(KMath.dist(s, c[0], c[1]) / 0.08), 1, 8)
-		var rm := clampi(ceili(KMath.dist(s, c[1], c[2]) / 0.08), 1, 8)
-		var quad := func(u, v, hh):
-			var p: Vector4 = c[0] * ((1.0 - u) * (1.0 - v)) + c[1] * (u * (1.0 - v)) + c[2] * (u * v) + c[3] * ((1.0 - u) * v)
-			return KMath.lift(s, KMath.normalize_point(s, p), hh)
-		buf.add_grid(rn, rm, func(u, v): return quad.call(u, v, h1), func(u, v): return Vector2(u, v), col, kind)
-		if h0 > 0.005:
-			buf.add_grid(rn, rm, func(u, v): return quad.call(u, v, h0), func(u, v): return Vector2(u, v), col * 0.5, kind)
+		add_prism(buf, s, blk.corners, blk.h0, blk.h1, blk.color, KIND_GATE if blk.kind == "gate" else KIND_BLOCK)
+	return buf.to_mesh()
+
+
+## A prism: footprint quad c (4 ground points, in order) extruded from h0 to h1.
+static func add_prism(buf: MeshBuf, s: int, c: Array, h0: float, h1: float, col: Color, kind: int) -> void:
+	var hn := clampi(ceili((h1 - h0) / 0.08), 1, 8)
+	for i in 4:
+		var a: Vector4 = c[i]
+		var b: Vector4 = c[(i + 1) % 4]
+		var en := clampi(ceili(KMath.dist(s, a, b) / 0.08), 1, 8)
+		buf.add_grid(en, hn,
+			func(t, hh): return KMath.lift(s, KMath.normalize_point(s, a.lerp(b, t)), lerpf(h0, h1, hh)),
+			func(t, hh): return Vector2(t, hh),
+			col * SIDE_SHADE[i] if kind != KIND_GATE else col, kind)
+	var rn := clampi(ceili(KMath.dist(s, c[0], c[1]) / 0.08), 1, 8)
+	var rm := clampi(ceili(KMath.dist(s, c[1], c[2]) / 0.08), 1, 8)
+	var quad := func(u, v, hh):
+		var p: Vector4 = c[0] * ((1.0 - u) * (1.0 - v)) + c[1] * (u * (1.0 - v)) + c[2] * (u * v) + c[3] * ((1.0 - u) * v)
+		return KMath.lift(s, KMath.normalize_point(s, p), hh)
+	buf.add_grid(rn, rm, func(u, v): return quad.call(u, v, h1), func(u, v): return Vector2(u, v), col, kind)
+	if h0 > 0.005:
+		buf.add_grid(rn, rm, func(u, v): return quad.call(u, v, h0), func(u, v): return Vector2(u, v), col * 0.5, kind)
+
+
+## Footprint from a rectangle in the local frame's Klein/affine coordinates.
+static func local_rect(s: int, x0: float, z0: float, x1: float, z1: float) -> Array:
+	return [
+		KMath.normalize_point(s, Vector4(x0, 0, z0, 1)), KMath.normalize_point(s, Vector4(x1, 0, z0, 1)),
+		KMath.normalize_point(s, Vector4(x1, 0, z1, 1)), KMath.normalize_point(s, Vector4(x0, 0, z1, 1)),
+	]
+
+
+## Enemy drone in its own frame: -z is forward. Eye glows (gate kind).
+static func build_enemy_mesh(s: int) -> ArrayMesh:
+	var buf := MeshBuf.new()
+	var body := Color(0.32, 0.30, 0.36)
+	var head := Color(0.62, 0.60, 0.66)
+	add_prism(buf, s, local_rect(s, -0.024, -0.016, 0.024, 0.016), 0.0, 0.10, body, KIND_BLOCK)
+	add_prism(buf, s, local_rect(s, -0.034, -0.012, 0.034, 0.012), 0.07, 0.095, body.lightened(0.15), KIND_BLOCK)
+	add_prism(buf, s, local_rect(s, -0.022, -0.022, 0.022, 0.022), 0.105, 0.15, head, KIND_BLOCK)
+	add_prism(buf, s, local_rect(s, -0.017, -0.027, 0.017, -0.021), 0.118, 0.134, Color(1.0, 0.25, 0.2), KIND_GATE)
+	add_prism(buf, s, local_rect(s, 0.034, -0.065, 0.044, -0.005), 0.072, 0.086, Color(0.12, 0.12, 0.14), KIND_BLOCK)
+	return buf.to_mesh()
+
+
+## A thin glowing ribbon along the geodesic from a to b (centre coordinates),
+## doubled with a vertical and a sideways offset so it reads from any angle.
+static func build_tracer_mesh(s: int, a: Vector4, b: Vector4, col: Color) -> ArrayMesh:
+	var buf := MeshBuf.new()
+	var w := 0.0035
+	var d := b - a
+	var side := Vector4(d.z, 0.0, -d.x, 0.0)
+	side = side / maxf(Vector3(side.x, side.y, side.z).length(), 1e-9) * w
+	var up := Vector4(0, w, 0, 0)
+	for off in [up, side]:
+		var a0 := KMath.normalize_point(s, a - off)
+		var a1 := KMath.normalize_point(s, a + off)
+		var b0 := KMath.normalize_point(s, b - off)
+		var b1 := KMath.normalize_point(s, b + off)
+		buf.add_grid(12, 1,
+			func(t, k): return KMath.normalize_point(s, (a0.lerp(b0, t)).lerp(a1.lerp(b1, t), k)),
+			func(t, k): return Vector2(t, k), col, KIND_GATE)
 	return buf.to_mesh()

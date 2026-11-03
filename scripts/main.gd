@@ -8,12 +8,14 @@ extends Node3D
 ##   --turn=DEG_PER_SEC --frames=N --shot=PATH (saves PNG then quits)
 ##   --profile (log slow frames + pipeline compiles; summary with --shot)
 ##   --novsync / --mailbox (vsync mode for profiling)
+##   --autofire (hold the trigger) --peace (enemies never fire)
 
 const KMath = preload("res://scripts/geometry/kmath.gd")
 const Tiling = preload("res://scripts/geometry/tiling.gd")
 const TileWorld = preload("res://scripts/world/tile_world.gd")
 const Builder = preload("res://scripts/world/region_builder.gd")
 const Player = preload("res://scripts/player/player.gd")
+const Combat = preload("res://scripts/combat/combat.gd")
 
 const REGIONS := [
 	{
@@ -47,7 +49,9 @@ var player: Player
 var cam: Camera3D
 var env: Environment
 var hud: Label
-var colliders: Array = []  ## blocks near the player, functionals in centre frame
+var colliders: Array = []  ## blocks of nearby tiles, functionals in centre frame
+var coll_ver := 0  ## bumped whenever colliders (or the centre frame) change
+var combat: Node3D
 
 var _fog_target := 0.0
 var _transition_t := -1.0
@@ -87,6 +91,10 @@ func _ready() -> void:
 	layer.add_child(hud)
 	player = Player.new()
 	_warm_pipelines()
+	combat = Combat.new()
+	combat.name = "Combat"
+	add_child(combat)
+	combat.setup(self)
 
 	for a in OS.get_cmdline_user_args():
 		var kv := a.trim_prefix("--").split("=", true, 1)
@@ -158,6 +166,7 @@ func enter_region(i: int, arriving := true) -> void:
 	if _transition_t < 0.0:
 		RenderingServer.global_shader_parameter_set("fog_density", _fog_target)
 	sync_world(true)
+	combat.on_region_entered()
 
 
 ## Place every visible tile. Meshes for tiles near the player are built now;
@@ -230,18 +239,22 @@ func _update_colliders() -> void:
 	var st: Dictionary = regions[cur]
 	var world: TileWorld = st.world
 	var s: int = st.cfg.s
-	var near_r: float = 2.0 * st.tg.circumradius + 0.2
+	# Shots and enemies need blocks well beyond the player's own tile; the
+	# outermost ring (just created, deep in fog) is skipped so it stays lazy.
+	var collide_r: float = minf(st.cfg.radius, 3.6)
 	colliders = []
+	coll_ver += 1
 	for id in world.visible_ids:
 		var f: Projection = world.frames[id]
-		if KMath.dist_origin(s, f.w) > near_r:
+		if KMath.dist_origin(s, f.w) > collide_r:
 			continue
 		var finv := KMath.inverse(s, f)
 		for blk in world.node(id).blocks:
 			var funcs: Array[Vector4] = []
 			for c in blk.funcs:
 				funcs.append(KMath.transform_functional(finv, c))
-			colliders.append({"funcs": funcs, "h0": blk.h0, "h1": blk.h1, "kind": blk.kind})
+			colliders.append({"funcs": funcs, "h0": blk.h0, "h1": blk.h1, "kind": blk.kind,
+				"center": f * blk.center, "reach": blk.reach})
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -288,7 +301,7 @@ func _process(delta: float) -> void:
 	if _args.has("turn"):
 		player.yaw_by(deg_to_rad(float(_args.turn)) * delta)
 	var run := Input.is_key_pressed(KEY_SHIFT) or _args.has("walk")
-	player.update(delta, move, run, Input.is_key_pressed(KEY_SPACE), colliders)
+	player.update(delta, move, run, Input.is_key_pressed(KEY_SPACE), colliders, coll_ver)
 
 	# Recentre when the player's foot leaves the centre tile.
 	var crossed := false
@@ -296,7 +309,9 @@ func _process(delta: float) -> void:
 		var e: int = st.tg.exit_edge(player.foot())
 		if e < 0 or world.node(world.center).nb[e] < 0:
 			break
-		player.apply_world_change(world.step_center(e))
+		var m := world.step_center(e)
+		player.apply_world_change(m)
+		combat.on_world_change(m)
 		sync_world()
 		crossed = true
 
@@ -309,8 +324,9 @@ func _process(delta: float) -> void:
 		_transition_t = 0.0
 		_transition_to = (cur + 1) % REGIONS.size()
 	_update_transition(delta)
+	combat.tick(delta)
 
-	hud.text = "%s   %s  {4,%d}\ntile %d   tiles visible %d / generated %d\nheight %.2f   %d fps   worst frame %.0f ms   vsync %s\nclick: mouse look · WASD · Shift run · Space jump · 1/2/3 regions · R respawn · V vsync · step on the glowing pad" % [
+	hud.text = "%s   %s  {4,%d}\ntile %d   tiles visible %d / generated %d\nheight %.2f   %d fps   worst frame %.0f ms   vsync %s\nclick: mouse look · WASD · Shift run · Space jump · hold LMB fire · 1/2/3 regions · R respawn · V vsync · glowing pad = next region" % [
 		st.cfg.name, ["hyperbolic H³", "flat E³", "spherical S³"][s + 1],
 		st.cfg.q, world.center, world.visible_ids.size(), world.nodes.size(), player.h, Engine.get_frames_per_second(),
 		_recent_worst * 1000.0, "off" if DisplayServer.window_get_vsync_mode() == DisplayServer.VSYNC_DISABLED else "on"]

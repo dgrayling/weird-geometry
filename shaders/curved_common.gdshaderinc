@@ -11,6 +11,7 @@ global uniform float max_dist;
 global uniform float fog_density;
 global uniform vec3 fog_color;
 uniform mat4 tile4;
+uniform vec4 tint = vec4(0.0);  // rgb blended in by alpha (hit flashes etc.)
 
 varying float vdist;
 varying float vkind;
@@ -58,6 +59,7 @@ void fragment() {
 	} else {
 		col *= 1.25 + 0.35 * sin(TIME * 3.0 + vdist * 8.0);
 	}
+	col = mix(col, tint.rgb, tint.a);
 	float f = exp(-fog_density * vdist);
 	// Colours are authored in sRGB; unshaded ALBEDO is linear.
 	ALBEDO = pow(mix(fog_color, col, f), vec3(2.2));
