@@ -5,6 +5,7 @@ extends Node3D
 ## 1/2/3 jump to a region, R respawn, F12 screenshot, Esc release mouse.
 ## Debug CLI (after `--`): --region=N --yaw=DEG --pitch=DEG --walk=SEC
 ##   --turn=DEG_PER_SEC --frames=N --shot=PATH (saves PNG then quits)
+##   --profile (with --shot: print the worst frame time)
 
 const KMath = preload("res://scripts/geometry/kmath.gd")
 const Tiling = preload("res://scripts/geometry/tiling.gd")
@@ -51,6 +52,8 @@ var _transition_t := -1.0
 var _transition_to := 0
 var _args := {}
 var _frame := 0
+var _worst_frame := 0.0
+var _pending: Array = []  ## [dist, tile id] awaiting a mesh, nearest first
 
 
 func _ready() -> void:
@@ -117,52 +120,79 @@ func enter_region(i: int, arriving := true) -> void:
 	world.center = 0
 	world.refresh()
 	player.reset(cfg.s, PI / 2.0 if arriving else -PI / 2.0)
-	var sky: Color = cfg.sky
-	env.background_color = sky
+	_set_sky(cfg.sky)
 	RenderingServer.global_shader_parameter_set("curv", float(cfg.s))
 	RenderingServer.global_shader_parameter_set("max_dist", cfg.max_dist)
-	RenderingServer.global_shader_parameter_set("fog_color", Vector3(sky.r, sky.g, sky.b))
 	_fog_target = cfg.fog_density
 	if _transition_t < 0.0:
 		RenderingServer.global_shader_parameter_set("fog_density", _fog_target)
-	sync_world()
+	sync_world(true)
 
 
-func sync_world() -> void:
+## Place every visible tile. Meshes for tiles near the player are built now;
+## far ones (always at the fog edge) are queued and built under a time budget.
+func sync_world(build_all := false) -> void:
 	var st: Dictionary = regions[cur]
 	var world: TileWorld = st.world
-	var cfg: Dictionary = st.cfg
 	var inst: Dictionary = st.inst
+	var near_r: float = 2.0 * st.tg.circumradius + 0.5
 	var seen := {}
+	_pending.clear()
 	for id in world.visible_ids:
 		seen[id] = true
-		var n = world.node(id)
 		if not inst.has(id):
-			if n.mesh == null:
-				n.mesh = Builder.build_mesh(cfg, st.tg, n)
-			var mi := MeshInstance3D.new()
-			mi.mesh = n.mesh
-			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			mi.extra_cull_margin = 16384.0
-			var mat := ShaderMaterial.new()
-			mat.shader = shader
-			if cfg.s > 0:
-				var far := ShaderMaterial.new()
-				far.shader = far_shader
-				mat.next_pass = far
-			mi.material_override = mat
-			st.root.add_child(mi)
-			inst[id] = mi
-		var m: MeshInstance3D = inst[id]
-		m.visible = true
-		var mat2: ShaderMaterial = m.material_override
-		mat2.set_shader_parameter("tile4", world.frames[id])
-		if mat2.next_pass:
-			(mat2.next_pass as ShaderMaterial).set_shader_parameter("tile4", world.frames[id])
+			var d := KMath.dist_origin(st.cfg.s, world.frames[id].w)
+			if build_all or d < near_r:
+				_make_instance(st, id)
+			else:
+				_pending.append([d, id])
+				continue
+		_place_instance(st, id)
 	for id in inst:
 		if not seen.has(id):
 			inst[id].visible = false
+	_pending.sort_custom(func(a, b): return a[0] < b[0])
 	_update_colliders()
+
+
+func _make_instance(st: Dictionary, id: int) -> void:
+	var cfg: Dictionary = st.cfg
+	var n = st.world.node(id)
+	if n.mesh == null:
+		n.mesh = Builder.build_mesh(cfg, st.tg, n)
+	var mi := MeshInstance3D.new()
+	mi.mesh = n.mesh
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.extra_cull_margin = 16384.0
+	var mat := ShaderMaterial.new()
+	mat.shader = shader
+	if cfg.s > 0:
+		var far := ShaderMaterial.new()
+		far.shader = far_shader
+		mat.next_pass = far
+	mi.material_override = mat
+	st.root.add_child(mi)
+	st.inst[id] = mi
+
+
+func _place_instance(st: Dictionary, id: int) -> void:
+	var m: MeshInstance3D = st.inst[id]
+	var f: Projection = st.world.frames[id]
+	m.visible = true
+	var mat: ShaderMaterial = m.material_override
+	mat.set_shader_parameter("tile4", f)
+	if mat.next_pass:
+		(mat.next_pass as ShaderMaterial).set_shader_parameter("tile4", f)
+
+
+func _build_pending(budget_usec: int) -> void:
+	var st: Dictionary = regions[cur]
+	var t0 := Time.get_ticks_usec()
+	while not _pending.is_empty() and Time.get_ticks_usec() - t0 < budget_usec:
+		var id: int = _pending.pop_front()[1]
+		if not st.inst.has(id):
+			_make_instance(st, id)
+		_place_instance(st, id)
 
 
 func _update_colliders() -> void:
@@ -203,6 +233,8 @@ func _unhandled_input(event: InputEvent) -> void:
 
 func _process(delta: float) -> void:
 	_frame += 1
+	if _frame > 30:
+		_worst_frame = maxf(_worst_frame, delta)
 	var st: Dictionary = regions[cur]
 	var world: TileWorld = st.world
 	var s: int = st.cfg.s
@@ -227,6 +259,7 @@ func _process(delta: float) -> void:
 		player.apply_world_change(world.step_center(e))
 		sync_world()
 
+	_build_pending(4000)
 	RenderingServer.global_shader_parameter_set("view4", player.view_matrix())
 
 	if _transition_t < 0.0 and player.on_gate(colliders):
@@ -240,26 +273,38 @@ func _process(delta: float) -> void:
 
 	if _args.has("shot") and _frame == int(_args.get("frames", "30")):
 		_screenshot(_args.shot)
+		if _args.has("profile"):
+			print("worst frame after warm-up: %.1f ms" % (_worst_frame * 1000.0))
 		get_tree().quit()
 
 
+## Gate warp: fog swells, the sky blends into the destination's colour and the
+## field of view balloons; the region swaps at the peak, hidden by the fog.
 func _update_transition(delta: float) -> void:
 	if _transition_t < 0.0:
 		return
 	var half := 0.45
 	var prev := _transition_t
 	_transition_t += delta
-	var fog: float
+	if prev < half and _transition_t >= half:
+		enter_region(_transition_to, true)
+	var t := clampf(_transition_t / (2.0 * half), 0.0, 1.0)
+	var swell := sin(PI * t)
 	if _transition_t < half:
-		fog = lerpf(_fog_target, 12.0, _transition_t / half)
-	else:
-		if prev < half:
-			enter_region(_transition_to, true)
-		fog = lerpf(12.0, _fog_target, clampf((_transition_t - half) / half, 0.0, 1.0))
-		if _transition_t >= 2.0 * half:
-			_transition_t = -1.0
-			fog = _fog_target
-	RenderingServer.global_shader_parameter_set("fog_density", fog)
+		var a: Color = REGIONS[cur].sky
+		var b: Color = REGIONS[_transition_to].sky
+		_set_sky(a.lerp(b, _transition_t / half))
+	RenderingServer.global_shader_parameter_set("fog_density", lerpf(_fog_target, 12.0, swell))
+	cam.fov = 80.0 + 45.0 * swell
+	if _transition_t >= 2.0 * half:
+		_transition_t = -1.0
+		cam.fov = 80.0
+		RenderingServer.global_shader_parameter_set("fog_density", _fog_target)
+
+
+func _set_sky(c: Color) -> void:
+	env.background_color = c
+	RenderingServer.global_shader_parameter_set("fog_color", Vector3(c.r, c.g, c.b))
 
 
 func _screenshot(path: String) -> void:

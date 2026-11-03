@@ -53,14 +53,31 @@ func view_matrix() -> Projection:
 func update(dt: float, move: Vector3, run: bool, jump: bool, colliders: Array) -> void:
 	if move != Vector3.ZERO:
 		var v := move.normalized() * (RUN if run else WALK) * dt
-		for attempt in [v, Vector3(v.x, 0, 0), Vector3(0, 0, v.z)]:
-			var len: float = attempt.length()
+		# Up to two slides: each hit removes the motion into that face.
+		for _i in 3:
+			var len := v.length()
 			if len < 1e-7:
-				continue
-			var gn := KMath.reorthonormalize_ground(s, G * KMath.translation(s, attempt / len, len))
-			if not _blocked(gn.w, colliders):
+				break
+			var gn := KMath.reorthonormalize_ground(s, G * KMath.translation(s, v / len, len))
+			var faces := _blocking_faces(gn.w, colliders)
+			if faces.is_empty():
 				G = gn
 				break
+			# Slide against the nearest face the motion actually pushes into.
+			# Face normals are taken in the player's local tangent frame; face
+			# values are negative inside a block, so inward = minus the gradient.
+			var best_n := Vector3.ZERO
+			var best_val := -INF
+			for f in faces:
+				var c := KMath.transform_functional(G, f)
+				var n := -Vector3(c.x, 0.0, c.z).normalized()
+				var val := (f as Vector4).dot(gn.w)
+				if v.dot(n) > 0.0 and val > best_val:
+					best_val = val
+					best_n = n
+			if best_n == Vector3.ZERO:
+				break
+			v -= best_n * v.dot(best_n)
 
 	var ground := _ground_level(G.w, colliders)
 	if jump and on_floor:
@@ -91,7 +108,8 @@ func _inside(funcs: Array, p: Vector4, margin: float) -> bool:
 	return true
 
 
-func _blocked(p: Vector4, colliders: Array) -> bool:
+## Faces (functionals) of the first block the point penetrates; empty if free.
+func _blocking_faces(p: Vector4, colliders: Array) -> Array:
 	var m := KMath.sin_k(s, RADIUS)
 	var lo := feet() + STEP
 	var hi := h + 0.02
@@ -99,8 +117,8 @@ func _blocked(p: Vector4, colliders: Array) -> bool:
 		if c.kind == "gate" or c.h1 <= lo or c.h0 >= hi:
 			continue
 		if _inside(c.funcs, p, m):
-			return true
-	return false
+			return c.funcs
+	return []
 
 
 func _ground_level(p: Vector4, colliders: Array) -> float:
