@@ -1,5 +1,5 @@
 extends SceneTree
-## Run: godot --path . -s tests/test_input.gd
+## Run: godot --path . -s tests/test_input.gd   (needs a window; keep hands off it)
 ## Drives the real game scene with synthetic keyboard/mouse events.
 
 const KMath = preload("res://scripts/geometry/kmath.gd")

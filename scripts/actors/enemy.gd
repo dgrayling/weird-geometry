@@ -23,7 +23,7 @@ var can_see := false
 var sight_timer := 0.0  ## next line-of-sight check
 var lost_timer := 0.0
 var fire_timer := 1.0
-var wander_turn := 0.0
+var wander_turn := 0.0  ## remaining yaw to turn while wandering
 var wander_timer := 0.0
 var strafe := 1.0
 var strafe_timer := 0.0
@@ -90,14 +90,19 @@ func think(dt: float, player_foot: Vector4, colliders: Array, ver: int) -> bool:
 	var speed := WANDER_SPEED
 	match state:
 		State.WANDER:
+			# Walk straight, now and then turning by a set amount (no
+			# endless circling); turn away from walls.
 			wander_timer -= dt
 			if wander_timer <= 0.0:
-				wander_timer = rng.randf_range(1.5, 3.5)
-				wander_turn = rng.randf_range(-1.2, 1.2)
-			yaw_by(wander_turn * dt)
-			move = Vector3.FORWARD
-			if would_block(Vector3.FORWARD, 0.06):
-				wander_turn = PI * (1.0 if rng.randf() < 0.5 else -1.0)
+				wander_timer = rng.randf_range(2.0, 4.0)
+				wander_turn = rng.randf_range(-1.5, 1.5)
+			if would_block(Vector3.FORWARD, 0.06) and absf(wander_turn) < 0.3:
+				wander_turn = rng.randf_range(1.6, PI) * (1.0 if rng.randf() < 0.5 else -1.0)
+			var step := clampf(wander_turn, -1.8 * dt, 1.8 * dt)
+			yaw_by(step)
+			wander_turn -= step
+			if absf(wander_turn) < 0.3:
+				move = Vector3.FORWARD
 		State.FIGHT:
 			_turn_toward(player_foot, dt)
 			speed = FIGHT_SPEED

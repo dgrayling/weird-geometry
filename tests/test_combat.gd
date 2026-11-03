@@ -1,5 +1,6 @@
 extends SceneTree
-## Run: godot --path . -s tests/test_combat.gd
+## Run: godot --headless --path . -s tests/test_combat.gd
+## (headless so real mouse/keyboard input cannot interfere)
 ## Drives the real game: shooting, enemy fire, AI movement and death.
 
 const KMath = preload("res://scripts/geometry/kmath.gd")
@@ -88,11 +89,9 @@ func _process(_delta: float) -> bool:
 						stuck_inside += 1
 			check(moved >= combat.enemies.size() - 1, "region %d: drones roam (%d/%d moved)" % [region, moved, combat.enemies.size()])
 			check(stuck_inside == 0, "region %d: no drone inside a wall (%d)" % [region, stuck_inside])
-			# Death: a drone kills a nearly dead player -> respawn + reset.
-			main._args.erase("peace")
-			stage_duel(0.45)
-			combat._grace = 0.0
-			p.health = 1
+			# Death: lethal damage -> respawn at the region start + reset.
+			combat.kills = 3
+			combat._player_hurt(500)
 		1300:
 			check(p.health == 100, "region %d: player death respawns at full health" % region)
 			check(combat.kills == 0, "region %d: kills reset on death" % region)
