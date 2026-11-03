@@ -1,0 +1,40 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="Weird Geometry"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.7", "Forward Plus")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+
+[rendering]
+
+renderer/rendering_method="forward_plus"
+
+[shader_globals]
+
+view4={
+"type": "mat4",
+"value": Projection(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+}
+curv={
+"type": "float",
+"value": -1.0
+}
+max_dist={
+"type": "float",
+"value": 8.0
+}
+fog_density={
+"type": "float",
+"value": 0.7
+}
+fog_color={
+"type": "vec3",
+"value": Vector3(0.8, 0.85, 0.9)
+}
