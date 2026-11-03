@@ -2,13 +2,15 @@ extends Node3D
 ## Orchestrates regions, the player and rendering globals.
 ##
 ## Controls: click to capture mouse, WASD move, Shift run, Space jump,
-## 1/2/3 jump to a region, R respawn, V toggle vsync, F12 screenshot,
+## 1/2/3 jump to a region, R respawn, V toggle vsync, F11 or Alt+Enter
+## fullscreen, F12 screenshot,
 ## Esc release mouse. The HUD shows the worst frame of the last 2 seconds.
 ## Debug CLI (after `--`): --region=N --yaw=DEG --pitch=DEG --walk=SEC
 ##   --turn=DEG_PER_SEC --frames=N --shot=PATH (saves PNG then quits)
 ##   --profile (log slow frames + pipeline compiles; summary with --shot)
 ##   --novsync / --mailbox (vsync mode for profiling)
 ##   --autofire (hold the trigger) --peace (enemies never fire)
+##   --fullscreen (start fullscreen)
 
 const KMath = preload("res://scripts/geometry/kmath.gd")
 const Tiling = preload("res://scripts/geometry/tiling.gd")
@@ -99,6 +101,8 @@ func _ready() -> void:
 	for a in OS.get_cmdline_user_args():
 		var kv := a.trim_prefix("--").split("=", true, 1)
 		_args[kv[0]] = kv[1] if kv.size() > 1 else "1"
+	if _args.has("fullscreen"):
+		_set_fullscreen(true)
 	# Build every region's starting area now (~0.15 s) so the first trip
 	# through a gate doesn't stall mid-warp; then start in the chosen one.
 	for i in REGIONS.size():
@@ -276,8 +280,22 @@ func _unhandled_input(event: InputEvent) -> void:
 				DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED if on else DisplayServer.VSYNC_ENABLED)
 				# Without vsync, pace frames at the display's refresh rate.
 				Engine.max_fps = roundi(DisplayServer.screen_get_refresh_rate()) if on else 0
+			KEY_F11:
+				_set_fullscreen(not _is_fullscreen())
+			KEY_ENTER, KEY_KP_ENTER:
+				if event.alt_pressed:
+					_set_fullscreen(not _is_fullscreen())
 			KEY_F12:
 				_screenshot("user://shot_%d.png" % Time.get_unix_time_from_system())
+
+
+func _is_fullscreen() -> bool:
+	var m := DisplayServer.window_get_mode()
+	return m == DisplayServer.WINDOW_MODE_FULLSCREEN or m == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
+
+
+func _set_fullscreen(on: bool) -> void:
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN if on else DisplayServer.WINDOW_MODE_WINDOWED)
 
 
 func _process(delta: float) -> void:
@@ -326,7 +344,7 @@ func _process(delta: float) -> void:
 	_update_transition(delta)
 	combat.tick(delta)
 
-	hud.text = "%s   %s  {4,%d}\ntile %d   tiles visible %d / generated %d\nheight %.2f   %d fps   worst frame %.0f ms   vsync %s\nclick: mouse look · WASD · Shift run · Space jump · hold LMB fire · 1/2/3 regions · R respawn · V vsync · glowing pad = next region" % [
+	hud.text = "%s   %s  {4,%d}\ntile %d   tiles visible %d / generated %d\nheight %.2f   %d fps   worst frame %.0f ms   vsync %s\nclick: mouse look · WASD · Shift run · Space jump · hold LMB fire · 1/2/3 regions · R respawn · V vsync · F11 fullscreen · glowing pad = next region" % [
 		st.cfg.name, ["hyperbolic H³", "flat E³", "spherical S³"][s + 1],
 		st.cfg.q, world.center, world.visible_ids.size(), world.nodes.size(), player.h, Engine.get_frames_per_second(),
 		_recent_worst * 1000.0, "off" if DisplayServer.window_get_vsync_mode() == DisplayServer.VSYNC_DISABLED else "on"]
